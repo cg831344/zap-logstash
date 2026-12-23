@@ -15,12 +15,13 @@
 //	logger := zap.New(client.Core(zapcore.InfoLevel))
 //
 // The core keeps the JSON root schema stable. By default the dynamic Zap fields
-// are appended to the message as logfmt key=value pairs; a few chosen fields
-// can be promoted to the root with Config.PromoteFields.
+// are appended to the message as logfmt-like key=value pairs; a few chosen
+// fields can be promoted to the root with Config.PromoteFields.
 //
 // Delivery is best effort. Records are only in memory until they are written,
-// and a write only means that the local TCP socket accepted the bytes. See the
-// package README for the delivery guarantees.
+// a log call does not fail when its record is dropped, and a write only means
+// that the local TCP socket accepted the bytes. See the package README for the
+// delivery guarantees and for Stats, which shows what was dropped.
 package logstash
 
 import (
@@ -74,6 +75,11 @@ func (c *Client) NewLogger(level zapcore.LevelEnabler, opts ...zap.Option) *zap.
 // one line. Fields routed through this writer are not subject to
 // Config.FieldMode, PromoteFields or ExcludeFields, which are applied by the
 // core returned by Core.
+//
+// A nil error only means that the record was handed over. It is dropped, and
+// still reported as written, when it is larger than MaxRecordBytes or
+// MaxQueueBytes, or when the queue is full and QueueFullPolicy says so; Stats
+// has the counts. The error wraps ErrClosed once Close has started.
 func (c *Client) WriteSyncer() zapcore.WriteSyncer {
 	return c.writer
 }
@@ -97,16 +103,23 @@ func (c *Client) SyncContext(ctx context.Context) error {
 
 // Close stops accepting new records and waits for the queued ones to be
 // written, bounded by Config.ShutdownTimeout. If the timeout passes, the
-// remaining records are discarded and ErrCloseTimeout is returned. Calling
-// Close again is safe and returns the same result.
+// records that are still queued and the batch being sent are discarded and
+// ErrCloseTimeout is returned. While Logstash is unreachable the worker keeps
+// retrying, so Close then waits for the whole timeout. Calling Close again is
+// safe and returns the same result.
 //
 // Stop producing logs before calling Close. A write after Close returns
-// ErrClosed. logger.Sync must be called before Close, not after.
+// ErrClosed, which Zap reports on its internal error output once per log
+// call. logger.Sync must be called before Close, not after. A service that
+// shuts down on a context should use CloseContext, so that one deadline
+// governs the whole shutdown.
 func (c *Client) Close() error {
 	return c.writer.Close()
 }
 
-// CloseContext is Close with the caller's deadline or cancellation.
+// CloseContext is Close with the caller's deadline or cancellation. When ctx
+// ends first the client is closed with ErrCloseTimeout, like a Close that ran
+// out of Config.ShutdownTimeout.
 func (c *Client) CloseContext(ctx context.Context) error {
 	return c.writer.CloseContext(ctx)
 }

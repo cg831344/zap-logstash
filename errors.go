@@ -27,4 +27,11 @@ var (
 
 	// ErrWriteTimeout wraps write errors caused by the write deadline expiring.
 	ErrWriteTimeout = errors.New("logstash: tcp write timed out")
+
+	// ErrRetriesExhausted is passed to Config.OnError when a batch is discarded
+	// because it used up Config.MaxBatchRetries. The error also wraps the
+	// last dial or write failure. It is not returned by any method: the
+	// records are counted in Stats.DroppedAfterRetries, and Sync reports them
+	// as ErrSyncDropped.
+	ErrRetriesExhausted = errors.New("logstash: batch discarded after MaxBatchRetries")
 )

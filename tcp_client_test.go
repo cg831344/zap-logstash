@@ -448,3 +448,194 @@ func TestPanickingOnErrorDoesNotStopTheWorker(t *testing.T) {
 		t.Fatalf("the worker did not survive the panicking callback")
 	}
 }
+
+func TestErrorsDroppedStaysZeroWithoutOnError(t *testing.T) {
+	// Nothing listens here, so every dial fails and the worker keeps retrying.
+	c, _ := newTestClient(t, func(cfg *Config) {
+		cfg.Address = freeAddr(t)
+		cfg.ShutdownTimeout = 100 * time.Millisecond
+	})
+	writeRaw(t, c, record(1))
+
+	s := eventuallyStat(t, c, "several failed connection attempts", func(s Stats) bool { return s.Reconnects >= 3 })
+	if s.ErrorsDropped != 0 {
+		t.Fatalf("without an OnError callback there is nothing to drop, got %+v", s)
+	}
+}
+
+func TestSlowOnErrorDropsTheExcess(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	c, _ := newTestClient(t, func(cfg *Config) {
+		cfg.Address = freeAddr(t)
+		cfg.ReconnectInterval = time.Millisecond
+		cfg.ReconnectMaxInterval = time.Millisecond
+		cfg.OnError = func(error) {
+			calls.Add(1)
+			<-release
+		}
+		cfg.ShutdownTimeout = 100 * time.Millisecond
+	})
+	writeRaw(t, c, record(1))
+
+	// The callback is stuck on the first failure. The channel behind it takes
+	// onErrorBuffer more; every failure after that is dropped and counted.
+	eventuallyStat(t, c, "failures to pile up behind the blocked callback", func(s Stats) bool { return s.ErrorsDropped > 0 })
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("OnError was called %d times at once; the calls are made one at a time", n)
+	}
+	close(release)
+}
+
+func TestMaxBatchRetriesDiscardsTheBatch(t *testing.T) {
+	errs := make(chan error, 16)
+	c, srv := newTestClient(t, func(cfg *Config) {
+		cfg.MaxBatchRetries = 2
+		cfg.OnError = func(err error) { errs <- err }
+	})
+
+	// The first three connections accept nothing: the batch fails on its
+	// first attempt and on both of its retries.
+	var dials atomic.Int32
+	next := c.writer.dial
+	c.writer.dial = func(ctx context.Context, addr string) (net.Conn, error) {
+		if dials.Add(1) <= 3 {
+			return &fakeConn{script: func(int, []byte) (int, error) { return 0, io.ErrClosedPipe }}, nil
+		}
+		return next(ctx, addr)
+	}
+
+	writeRaw(t, c, record(1))
+	s := eventuallyStat(t, c, "the batch to be given up", func(s Stats) bool { return s.DroppedAfterRetries == 1 })
+	if s.WriteErrors != 3 || s.SentRecords != 0 || s.DroppedBytes != uint64(len(record(1))) {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+	if !strings.Contains(s.LastError, ErrRetriesExhausted.Error()) {
+		t.Fatalf("LastError = %q, want it to name the exhausted retries", s.LastError)
+	}
+
+	// OnError got every failed attempt and then, last, the decision to give
+	// up, in a form the caller can recognize.
+	for attempt := 1; attempt <= 3; attempt++ {
+		select {
+		case err := <-errs:
+			if errors.Is(err, ErrRetriesExhausted) {
+				t.Fatalf("OnError received %v on attempt %d, want the plain write error first", err, attempt)
+			}
+		default:
+			t.Fatalf("OnError was not told about failed attempt %d", attempt)
+		}
+	}
+	select {
+	case err := <-errs:
+		if !errors.Is(err, ErrRetriesExhausted) || !strings.Contains(err.Error(), io.ErrClosedPipe.Error()) {
+			t.Fatalf("OnError received %v, want an error wrapping ErrRetriesExhausted and the write error", err)
+		}
+	default:
+		t.Fatalf("OnError was not told about the discarded batch")
+	}
+
+	// The worker carries on: the queue is no longer blocked by the batch.
+	writeRaw(t, c, record(2))
+	expectIDs(t, srv.waitLines(t, 1, 5*time.Second), 2)
+	if err := c.Sync(); !errors.Is(err, ErrSyncDropped) {
+		t.Fatalf("Sync = %v, want ErrSyncDropped for the discarded record", err)
+	}
+}
+
+func TestMaxBatchRetriesDefaultIsUnlimited(t *testing.T) {
+	c, _ := newTestClient(t, func(cfg *Config) {
+		cfg.ReconnectInterval = time.Millisecond
+		cfg.ReconnectMaxInterval = time.Millisecond
+		cfg.ShutdownTimeout = 100 * time.Millisecond
+	})
+	c.writer.dial = func(context.Context, string) (net.Conn, error) {
+		return &fakeConn{script: func(int, []byte) (int, error) { return 0, io.ErrClosedPipe }}, nil
+	}
+	writeRaw(t, c, record(1))
+
+	s := eventuallyStat(t, c, "the batch to be retried again and again", func(s Stats) bool { return s.WriteErrors >= 5 })
+	if s.DroppedAfterRetries != 0 {
+		t.Fatalf("without a limit a batch is never given up: %+v", s)
+	}
+}
+
+func TestPeerResetIsNoticedWhileIdle(t *testing.T) {
+	c, srv := newTestClient(t, nil)
+
+	var accepts atomic.Int32
+	srv.setHandler(func(conn net.Conn) {
+		defer conn.Close()
+		if accepts.Add(1) > 1 {
+			srv.defaultHandle(conn)
+			return
+		}
+		// First connection: read one record, then reset the connection, the
+		// way a crashing peer or a middlebox that dropped the flow would.
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err == nil {
+			srv.addLine(strings.TrimSuffix(line, "\n"))
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0) // Close sends RST instead of FIN
+		}
+	})
+
+	writeRaw(t, c, record(1))
+	srv.waitLines(t, 1, 5*time.Second)
+
+	// The reset ends the read that watches the connection, which is dropped
+	// before anything else is written to it.
+	eventuallyStat(t, c, "the reset connection to be dropped", func(s Stats) bool { return !s.Connected })
+
+	writeRaw(t, c, record(2))
+	lines := srv.waitLines(t, 2, 5*time.Second)
+	if lines[0] != `{"id":1}` || lines[1] != `{"id":2}` {
+		t.Fatalf("received %q", lines)
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("the server accepted %d connections, want 2", got)
+	}
+	s := c.Stats()
+	if s.Reconnects != 1 || s.SentRecords != 2 || !s.Connected {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+	if s.WriteErrors != 0 || s.RetriedBatches != 0 {
+		t.Fatalf("the reset connection must be dropped before a write, not after: %+v", s)
+	}
+}
+
+func TestPeerHalfCloseEndsTheConnection(t *testing.T) {
+	// The peer closes only its own write side. The client cannot tell that
+	// apart from a peer that has gone away, so it treats the connection as
+	// finished and reconnects for the next batch.
+	accepted := make(chan net.Conn, 4)
+	c, srv := newTestClient(t, nil)
+	srv.setHandler(func(conn net.Conn) {
+		accepted <- conn
+		srv.defaultHandle(conn) // reads lines until the client closes its side
+	})
+
+	writeRaw(t, c, record(1))
+	srv.waitLines(t, 1, 5*time.Second)
+	first := <-accepted
+	tc, ok := first.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("connection is a %T, the test needs a *net.TCPConn", first)
+	}
+	if err := tc.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	eventuallyStat(t, c, "the half-closed connection to be dropped", func(s Stats) bool { return !s.Connected })
+
+	writeRaw(t, c, record(2))
+	lines := srv.waitLines(t, 2, 5*time.Second)
+	if lines[0] != `{"id":1}` || lines[1] != `{"id":2}` {
+		t.Fatalf("received %q", lines)
+	}
+	s := c.Stats()
+	if s.Reconnects != 1 || s.SentRecords != 2 || s.WriteErrors != 0 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+}

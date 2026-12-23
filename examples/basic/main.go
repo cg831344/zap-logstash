@@ -98,11 +98,17 @@ func run() error {
 
 	// Stop producing logs first. Then Sync through the logger, so that
 	// everything queued so far is written, and only then Close the client.
-	// Calling logger.Sync after Close is too late.
+	// Calling logger.Sync after Close is too late, and logging after Close
+	// only produces errors.
 	if err := logger.Sync(); err != nil {
 		fmt.Fprintln(os.Stderr, "sync:", err)
 	}
-	if err := client.Close(); err != nil {
+	// Close waits for the queue to drain. ctx is already done by now, so the
+	// deadline for the drain comes from a fresh context: if it passes,
+	// CloseContext returns ErrCloseTimeout and discards what is still queued.
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.CloseContext(shutdown); err != nil {
 		fmt.Fprintln(os.Stderr, "close:", err)
 	}
 	fmt.Printf("final stats: %+v\n", client.Stats())

@@ -23,6 +23,7 @@ func TestDefaultConfig(t *testing.T) {
 		FieldMode: FieldModeInline, FieldsKey: "fields",
 		Level:                zapcore.InfoLevel,
 		QueueSize:            10000,
+		MaxQueueBytes:        64 << 20,
 		QueueFullPolicy:      QueueFullDropNewest,
 		EnqueueTimeout:       time.Second,
 		BatchSize:            100,
@@ -36,8 +37,11 @@ func TestDefaultConfig(t *testing.T) {
 		ReconnectMaxInterval: 30 * time.Second,
 		ShutdownTimeout:      5 * time.Second,
 		SyncTimeout:          5 * time.Second,
+		MaxBatchRetries:      0,
+		DisableExitSync:      false,
 	}
 	if cfg.FieldMode != want.FieldMode || cfg.FieldsKey != want.FieldsKey || cfg.QueueSize != want.QueueSize ||
+		cfg.MaxQueueBytes != want.MaxQueueBytes ||
 		cfg.QueueFullPolicy != want.QueueFullPolicy || cfg.EnqueueTimeout != want.EnqueueTimeout ||
 		cfg.BatchSize != want.BatchSize || cfg.MaxBatchBytes != want.MaxBatchBytes ||
 		cfg.FlushInterval != want.FlushInterval || cfg.MaxRecordBytes != want.MaxRecordBytes ||
@@ -56,6 +60,8 @@ func TestConfigDefaultsAppliedToZeroValues(t *testing.T) {
 	}
 	def := DefaultConfig()
 	if rc.FieldMode != def.FieldMode || rc.FieldsKey != def.FieldsKey || rc.QueueSize != def.QueueSize ||
+		rc.MaxQueueBytes != def.MaxQueueBytes || rc.MaxBatchRetries != def.MaxBatchRetries ||
+		rc.DisableExitSync != def.DisableExitSync ||
 		rc.QueueFullPolicy != def.QueueFullPolicy || rc.EnqueueTimeout != def.EnqueueTimeout ||
 		rc.BatchSize != def.BatchSize || rc.MaxBatchBytes != def.MaxBatchBytes || rc.FlushInterval != def.FlushInterval ||
 		rc.MaxRecordBytes != def.MaxRecordBytes || rc.DialTimeout != def.DialTimeout || rc.WriteTimeout != def.WriteTimeout ||
@@ -83,6 +89,8 @@ func TestConfigValidation(t *testing.T) {
 		{"fields key is fixed", func(c *Config) { c.FieldsKey = "message" }, "Config.FieldsKey"},
 		{"unknown queue policy", func(c *Config) { c.QueueFullPolicy = "block_forever" }, "Config.QueueFullPolicy"},
 		{"negative queue size", func(c *Config) { c.QueueSize = -1 }, "Config.QueueSize"},
+		{"negative max queue bytes", func(c *Config) { c.MaxQueueBytes = -1 }, "Config.MaxQueueBytes"},
+		{"negative max batch retries", func(c *Config) { c.MaxBatchRetries = -1 }, "Config.MaxBatchRetries"},
 		{"negative batch size", func(c *Config) { c.BatchSize = -1 }, "Config.BatchSize"},
 		{"negative max batch bytes", func(c *Config) { c.MaxBatchBytes = -1 }, "Config.MaxBatchBytes"},
 		{"negative flush interval", func(c *Config) { c.FlushInterval = -time.Second }, "Config.FlushInterval"},

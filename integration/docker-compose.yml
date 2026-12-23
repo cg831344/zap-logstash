@@ -1,13 +1,23 @@
 # Optional environment for trying zap-logstash against a real Logstash 6.8 and
-# Elasticsearch 6.8:
+# Elasticsearch 6.8. It has not been verified end to end yet; see the section
+# "连接真实的 Logstash" in the README for what to check.
 #
 #   docker compose -f integration/docker-compose.yml up -d
 #   go run ./examples/basic
 #   curl 'http://localhost:9200/app-logs-*/_search?pretty'
 #
+# With an older Docker installation the first command is "docker-compose"
+# (with a hyphen) instead of "docker compose".
+#
 # Create the index template first if you want the fixed mapping; see README.md.
 services:
   elasticsearch:
+    # The 6.8.23 images are published for linux/amd64 only. Stating the
+    # platform lets this file start on Apple Silicon as well, where both
+    # services run under emulation: slower, and not representative of a
+    # production host. Prefer an x86_64 Linux machine for anything to be
+    # measured.
+    platform: linux/amd64
     image: docker.elastic.co/elasticsearch/elasticsearch-oss:6.8.23
     environment:
       discovery.type: single-node
@@ -21,6 +31,7 @@ services:
       retries: 30
 
   logstash:
+    platform: linux/amd64
     image: docker.elastic.co/logstash/logstash-oss:6.8.23
     depends_on:
       elasticsearch:
@@ -28,4 +39,6 @@ services:
     ports:
       - "5000:5000"
     volumes:
+      # The pipeline path of the official image. After starting, confirm that
+      # the pipeline was really loaded; see the README.
       - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro

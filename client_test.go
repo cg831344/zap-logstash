@@ -420,6 +420,33 @@ func TestPanicLevelFlushesWithoutSync(t *testing.T) {
 	logger.Log(zapcore.PanicLevel, "boom")
 }
 
+func TestDisableExitSync(t *testing.T) {
+	// With the exit sync turned off, a panic-level entry is queued and nothing
+	// more: the log call does not wait for the send.
+	c, srv := newTestClient(t, func(cfg *Config) {
+		cfg.FlushInterval = 10 * time.Second // only an explicit Sync gets the record out
+		cfg.DisableExitSync = true
+	})
+	logger := c.NewLogger(zapcore.InfoLevel)
+
+	defer func() {
+		if r := recover(); r != "boom" {
+			t.Fatalf("panic level did not panic with the message, got %v", r)
+		}
+		if s := c.Stats(); s.Enqueued != 1 || s.SentRecords != 0 {
+			t.Fatalf("unexpected stats after the log call: %+v", s)
+		}
+		if err := c.Sync(); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		lines := srv.waitLines(t, 1, 2*time.Second)
+		if m := decodeLine(t, lines[0]+"\n"); m["level"] != "PANIC" {
+			t.Fatalf("unexpected record: %v", m)
+		}
+	}()
+	logger.Log(zapcore.PanicLevel, "boom")
+}
+
 func TestIntegrationLogstash(t *testing.T) {
 	addr := os.Getenv("ZAP_LOGSTASH_ADDR")
 	if addr == "" {

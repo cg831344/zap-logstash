@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logfmt/logfmt"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -282,6 +283,11 @@ func TestInlineMode_SpecialCharacters(t *testing.T) {
 	}
 	m := decodeLine(t, encodeLine(t, baseConfig(), entry(zapcore.InfoLevel, "m"), nil, fields))
 
+	// An invalid UTF-8 byte is the one value that does not survive: it comes
+	// back as the replacement character, as in the JSON modes.
+	want := append([]string(nil), values...)
+	want[9] = "invalid\ufffdutf8"
+
 	pairs := parseLogfmt(t, strings.TrimPrefix(m["message"].(string), "m "))
 	if len(pairs) != len(values) {
 		t.Fatalf("got %d pairs, want %d: %v", len(pairs), len(values), pairs)
@@ -290,27 +296,184 @@ func TestInlineMode_SpecialCharacters(t *testing.T) {
 		if p.key != fmt.Sprintf("k%02d", i) {
 			t.Errorf("pair %d has key %q", i, p.key)
 		}
-		if p.val != values[i] {
-			t.Errorf("value %d = %q, want %q", i, p.val, values[i])
+		if p.val != want[i] {
+			t.Errorf("value %d = %q, want %q", i, p.val, want[i])
 		}
 	}
 }
 
 func TestInlineMode_SpecialCharacterKeys(t *testing.T) {
+	// A key that is not a bare token is percent-encoded: never quoted, which
+	// logfmt parsers reject, and never stripped. The order is that of the raw
+	// keys.
 	line := encodeLine(t, baseConfig(), entry(zapcore.InfoLevel, "m"), nil, []zapcore.Field{
 		zap.String("key with space", "v1"),
 		zap.String(`key"quote`, "v2"),
 		zap.String("", "v3"),
 	})
 	m := decodeLine(t, line)
-	pairs := parseLogfmt(t, strings.TrimPrefix(m["message"].(string), "m "))
-	want := []kv{{"", "v3"}, {"key with space", "v1"}, {`key"quote`, "v2"}}
-	if len(pairs) != len(want) {
-		t.Fatalf("got %v, want %v", pairs, want)
+	if got := m["message"]; got != `m %%=v3 key%20with%20space=v1 key%22quote=v2` {
+		t.Fatalf("message = %q", got)
 	}
-	for i := range want {
-		if pairs[i] != want[i] {
-			t.Errorf("pair %d = %v, want %v", i, pairs[i], want[i])
+
+	// A namespace key is encoded the same way.
+	line = encodeLine(t, baseConfig(), entry(zapcore.InfoLevel, "m"), nil, []zapcore.Field{
+		zap.Namespace("request id"), zap.String("a=b", "v"),
+	})
+	if got := decodeLine(t, line)["message"]; got != `m request%20id.a%3Db=v` {
+		t.Fatalf("message = %q", got)
+	}
+}
+
+func TestEncodeKey(t *testing.T) {
+	cases := map[string]string{
+		"plain":          "plain",
+		"http.method":    "http.method",
+		"Key_0-9":        "Key_0-9",
+		"":               "%%",
+		"key with space": "key%20with%20space",
+		`key"quote`:      "key%22quote",
+		"a=b":            "a%3Db",
+		"50%":            "50%25",
+		"a%20b":          "a%2520b", // a literal %20 must not read back as a space
+		"错误":             "%E9%94%99%E8%AF%AF",
+		"tab\tkey":       "tab%09key",
+		"bad\xffutf8":    "bad%FFutf8",
+		"%%":             "%25%25", // not the empty key
+	}
+	for key, want := range cases {
+		if got := encodeKey(key); got != want {
+			t.Errorf("encodeKey(%q) = %q, want %q", key, got, want)
+		}
+	}
+	// Keys that differ never share an encoding.
+	seen := map[string]string{}
+	for key := range cases {
+		enc := encodeKey(key)
+		if other, ok := seen[enc]; ok {
+			t.Errorf("keys %q and %q both encode to %q", other, key, enc)
+		}
+		seen[enc] = key
+	}
+}
+
+// TestInlineMode_GoLogfmtRoundTrip checks the compatibility the README
+// promises: go-logfmt's decoder reads the key=value part of an inline message
+// back into the same pairs.
+func TestInlineMode_GoLogfmtRoundTrip(t *testing.T) {
+	keys := []string{
+		"plain", "http.method_1-a", "", "key with space", `key"quote`, "a=b", "50%", `a\b`,
+		"tab\tkey", "line\nkey", "错误", "ctl\x00\x1b", "bad\xffutf8",
+	}
+	values := []string{
+		"", "plain", "1.5s", "two words", "a=b", `q"uote`, `back\slash`, "line\nbreak", "tab\there",
+		"\x00\x01\x07\x08\x0b\x0c\x1b\x7f", "中文值", "\u00a0\u2028", "\U000E0001", `{"json":"like"}`, "50%",
+	}
+	// Decoded form of each value: only invalid UTF-8 changes.
+	afterRoundTrip := func(v string) string {
+		return strings.ReplaceAll(v, "\xff", "\ufffd")
+	}
+
+	for _, key := range keys {
+		for _, value := range values {
+			fields := []zapcore.Field{zap.String(key, value)}
+			line := encodeLine(t, baseConfig(), entry(zapcore.InfoLevel, "m"), nil, fields)
+			msg := decodeLine(t, line)["message"].(string)
+			pairs := decodeWithGoLogfmt(t, strings.TrimPrefix(msg, "m "))
+			want := []kv{{encodeKey(key), afterRoundTrip(value)}}
+			if fmt.Sprint(pairs) != fmt.Sprint(want) {
+				t.Errorf("key %q, value %q: go-logfmt read %v, want %v (message %q)", key, value, pairs, want, msg)
+			}
+		}
+	}
+
+	// Several fields at once, as a real message has them, including values
+	// that would start a new pair if they were bare.
+	fields := []zapcore.Field{
+		zap.String("b", "two words"), zap.String("a", "x"), zap.Duration("took", 1500*time.Millisecond),
+		zap.String("c", "line\nbreak"), zap.String("d", "=leading"), zap.Int("n", 42),
+	}
+	line := encodeLine(t, baseConfig(), entry(zapcore.InfoLevel, "m"), nil, fields)
+	msg := decodeLine(t, line)["message"].(string)
+	pairs := decodeWithGoLogfmt(t, strings.TrimPrefix(msg, "m "))
+	want := []kv{{"a", "x"}, {"b", "two words"}, {"c", "line\nbreak"}, {"d", "=leading"}, {"n", "42"}, {"took", "1.5s"}}
+	if fmt.Sprint(pairs) != fmt.Sprint(want) {
+		t.Fatalf("go-logfmt read %v, want %v", pairs, want)
+	}
+}
+
+// decodeWithGoLogfmt reads s as one logfmt record and returns its pairs.
+func decodeWithGoLogfmt(t *testing.T, s string) []kv {
+	t.Helper()
+	dec := logfmt.NewDecoder(strings.NewReader(s))
+	if !dec.ScanRecord() {
+		t.Fatalf("go-logfmt found no record in %q: %v", s, dec.Err())
+	}
+	var pairs []kv
+	for dec.ScanKeyval() {
+		pairs = append(pairs, kv{string(dec.Key()), string(dec.Value())})
+	}
+	if err := dec.Err(); err != nil {
+		t.Fatalf("go-logfmt could not read %q: %v", s, err)
+	}
+	if dec.ScanRecord() {
+		t.Fatalf("go-logfmt found more than one record in %q", s)
+	}
+	return pairs
+}
+
+func TestDurationEncodingIsTheSameInEveryMode(t *testing.T) {
+	// EncoderConfig.EncodeDuration is the one setting that decides how a
+	// duration reads, whichever field mode is used and whether or not the
+	// field is promoted.
+	const text = "1.5s"
+	variants := []struct {
+		name   string
+		encode zapcore.DurationEncoder
+		want   any    // the JSON value of 1500 ms
+		text   string // how the same value reads inside an inline message
+	}{
+		{"default", nil, text, text},
+		{"string", zapcore.StringDurationEncoder, text, text},
+		{"nanos", zapcore.NanosDurationEncoder, float64(1500000000), "1500000000"},
+	}
+	fields := []zapcore.Field{zap.Duration("took", 1500*time.Millisecond)}
+
+	for _, v := range variants {
+		for _, mode := range []FieldMode{FieldModeInline, FieldModeObject, FieldModeFlat} {
+			cfg := baseConfig()
+			cfg.FieldMode = mode
+			if v.encode != nil {
+				enc := DefaultEncoderConfig()
+				enc.EncodeDuration = v.encode
+				cfg.EncoderConfig = &enc
+			}
+
+			// Promoted: the root field is the same in every mode.
+			cfg.PromoteFields = []string{"took"}
+			m := decodeLine(t, encodeLine(t, cfg, entry(zapcore.InfoLevel, "m"), nil, fields))
+			if m["took"] != v.want {
+				t.Errorf("%s/%s: promoted took = %v (%T), want %v", v.name, mode, m["took"], m["took"], v.want)
+			}
+
+			// Not promoted: inline shows the same text in the message, and
+			// object and flat hold the same JSON value.
+			cfg.PromoteFields = nil
+			m = decodeLine(t, encodeLine(t, cfg, entry(zapcore.InfoLevel, "m"), nil, fields))
+			switch mode {
+			case FieldModeInline:
+				if got := m["message"]; got != "m took="+v.text {
+					t.Errorf("%s/inline: message = %q", v.name, got)
+				}
+			case FieldModeObject:
+				if got := m["fields"].(map[string]any)["took"]; got != v.want {
+					t.Errorf("%s/object: took = %v (%T), want %v", v.name, got, got, v.want)
+				}
+			case FieldModeFlat:
+				if got := m["took"]; got != v.want {
+					t.Errorf("%s/flat: took = %v (%T), want %v", v.name, got, got, v.want)
+				}
+			}
 		}
 	}
 }
@@ -481,7 +644,7 @@ func TestObjectMode(t *testing.T) {
 		t.Fatalf("message = %q", m["message"])
 	}
 	raw, _ := json.Marshal(m["fields"])
-	want := `{"amount":100,"order_id":"123","req":{"id":"r-1"},"tags":["a","b"],"tenant":"acme","took":1000000000}`
+	want := `{"amount":100,"order_id":"123","req":{"id":"r-1"},"tags":["a","b"],"tenant":"acme","took":"1s"}`
 	if string(raw) != want {
 		t.Fatalf("fields = %s, want %s", raw, want)
 	}
@@ -554,7 +717,7 @@ func TestStaticFields(t *testing.T) {
 	m := decodeLine(t, line)
 	for k, want := range map[string]any{
 		"env": "prod", "region": float64(1), "ratio": 0.5, "ok": true,
-		"when": "2026-12-23T15:00:00+08:00", "took": float64(1000000000), "raw": "AQI=",
+		"when": "2026-12-23T15:00:00+08:00", "took": "1s", "raw": "AQI=",
 		"obj": map[string]any{"a": float64(1)},
 	} {
 		if fmt.Sprint(m[k]) != fmt.Sprint(want) {

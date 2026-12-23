@@ -42,21 +42,24 @@ type asyncWriter struct {
 	connMu sync.Mutex
 	conn   net.Conn
 
-	enqueued         atomic.Uint64
-	sentRecords      atomic.Uint64
-	sentBytes        atomic.Uint64
-	sentBatches      atomic.Uint64
-	droppedQueueFull atomic.Uint64
-	droppedOldest    atomic.Uint64
-	droppedOversize  atomic.Uint64
-	droppedClosed    atomic.Uint64
-	droppedShutdown  atomic.Uint64
-	dialAttempts     atomic.Uint64
-	reconnects       atomic.Uint64
-	writeErrors      atomic.Uint64
-	retriedBatches   atomic.Uint64
-	errorsDropped    atomic.Uint64
-	lastError        atomic.Pointer[string]
+	enqueued            atomic.Uint64
+	sentRecords         atomic.Uint64
+	sentBytes           atomic.Uint64
+	sentBatches         atomic.Uint64
+	inFlightBytes       atomic.Int64 // taken out of the queue by the worker and not yet written or discarded
+	droppedQueueFull    atomic.Uint64
+	droppedOldest       atomic.Uint64
+	droppedOversize     atomic.Uint64
+	droppedClosed       atomic.Uint64
+	droppedShutdown     atomic.Uint64
+	droppedAfterRetries atomic.Uint64
+	droppedBytes        atomic.Uint64 // size of the records dropped for every reason but DroppedClosed
+	dialAttempts        atomic.Uint64
+	reconnects          atomic.Uint64
+	writeErrors         atomic.Uint64
+	retriedBatches      atomic.Uint64
+	errorsDropped       atomic.Uint64
+	lastError           atomic.Pointer[string]
 
 	// errCh carries failures to Config.OnError without holding up the worker.
 	// It is nil when no callback is configured.
@@ -81,7 +84,7 @@ func newAsyncWriter(rc *resolvedConfig, dial dialFunc) *asyncWriter {
 	abortCtx, abortCancel := context.WithCancel(context.Background())
 	w := &asyncWriter{
 		rc:          rc,
-		queue:       newRecordQueue(rc.QueueSize),
+		queue:       newRecordQueue(rc.QueueSize, rc.MaxQueueBytes),
 		dial:        dial,
 		abortCtx:    abortCtx,
 		abortCancel: abortCancel,
@@ -103,32 +106,44 @@ func newAsyncWriter(rc *resolvedConfig, dial dialFunc) *asyncWriter {
 const onErrorBuffer = 32
 
 // Write implements io.Writer. It copies p into the queue without touching the
-// network, so callers may reuse p as soon as it returns. Like every
-// zapcore.WriteSyncer it reports len(p) bytes written even for a record that
-// was dropped; drops are visible in Stats.
+// network, so callers may reuse p as soon as it returns.
+//
+// Like every zapcore.WriteSyncer it reports len(p) bytes written and a nil
+// error even for a record that was dropped, so that a log call never fails
+// because of the transport: a nil error only means that the record was handed
+// over. It is dropped when it exceeds MaxRecordBytes or MaxQueueBytes, or when
+// the queue is full and QueueFullPolicy says so; only Stats shows that. The
+// error is non-nil, wrapping ErrClosed, only once Close has started.
 func (w *asyncWriter) Write(p []byte) (int, error) {
 	if w.closing.Load() {
 		w.droppedClosed.Add(1)
 		return 0, ErrClosed
 	}
-	rec, ok := copyRecord(p, w.rc.MaxRecordBytes)
+	rec, size, ok := copyRecord(p, w.rc.MaxRecordBytes)
 	if !ok {
 		w.droppedOversize.Add(1)
+		w.droppedBytes.Add(uint64(size))
 		return len(p), nil
 	}
 	if rec == nil { // an empty record would only produce an empty line
 		return len(p), nil
 	}
 
-	switch w.queue.put(rec, w.rc.QueueFullPolicy, w.rc.EnqueueTimeout) {
+	out := w.queue.put(rec, w.rc.QueueFullPolicy, w.rc.EnqueueTimeout)
+	switch out.result {
 	case putOK:
 		w.enqueued.Add(1)
 	case putEvicted:
 		w.enqueued.Add(1)
-		w.droppedOldest.Add(1)
-		w.progress.add(0, 1) // the evicted record will not be sent
+		w.droppedOldest.Add(uint64(out.evicted))
+		w.droppedBytes.Add(uint64(out.evictedBytes))
+		w.progress.add(0, uint64(out.evicted)) // the evicted records will not be sent
 	case putFull:
 		w.droppedQueueFull.Add(1)
+		w.droppedBytes.Add(uint64(size))
+	case putOversize:
+		w.droppedOversize.Add(1)
+		w.droppedBytes.Add(uint64(size))
 	default: // putClosed: Close started while this call was in progress
 		w.droppedClosed.Add(1)
 		return 0, ErrClosed
@@ -230,24 +245,30 @@ func (w *asyncWriter) forceClose() {
 
 // Stats returns a snapshot of the counters.
 func (w *asyncWriter) Stats() Stats {
+	queueLength, queueBytes := w.queue.usage()
 	return Stats{
-		Enqueued:         w.enqueued.Load(),
-		SentRecords:      w.sentRecords.Load(),
-		SentBytes:        w.sentBytes.Load(),
-		SentBatches:      w.sentBatches.Load(),
-		DroppedQueueFull: w.droppedQueueFull.Load(),
-		DroppedOldest:    w.droppedOldest.Load(),
-		DroppedOversize:  w.droppedOversize.Load(),
-		DroppedClosed:    w.droppedClosed.Load(),
-		DroppedShutdown:  w.droppedShutdown.Load(),
-		Reconnects:       w.reconnects.Load(),
-		WriteErrors:      w.writeErrors.Load(),
-		RetriedBatches:   w.retriedBatches.Load(),
-		QueueLength:      w.queue.len(),
-		QueueCapacity:    w.rc.QueueSize,
-		Connected:        w.isConnected(),
-		ErrorsDropped:    w.errorsDropped.Load(),
-		LastError:        stringOrEmpty(w.lastError.Load()),
+		Enqueued:            w.enqueued.Load(),
+		SentRecords:         w.sentRecords.Load(),
+		SentBytes:           w.sentBytes.Load(),
+		SentBatches:         w.sentBatches.Load(),
+		DroppedQueueFull:    w.droppedQueueFull.Load(),
+		DroppedOldest:       w.droppedOldest.Load(),
+		DroppedOversize:     w.droppedOversize.Load(),
+		DroppedClosed:       w.droppedClosed.Load(),
+		DroppedShutdown:     w.droppedShutdown.Load(),
+		DroppedAfterRetries: w.droppedAfterRetries.Load(),
+		DroppedBytes:        w.droppedBytes.Load(),
+		Reconnects:          w.reconnects.Load(),
+		WriteErrors:         w.writeErrors.Load(),
+		RetriedBatches:      w.retriedBatches.Load(),
+		QueueLength:         queueLength,
+		QueueCapacity:       w.rc.QueueSize,
+		QueueBytes:          uint64(queueBytes),
+		QueueCapacityBytes:  w.rc.MaxQueueBytes,
+		InFlightBytes:       uint64(max(w.inFlightBytes.Load(), 0)),
+		Connected:           w.isConnected(),
+		ErrorsDropped:       w.errorsDropped.Load(),
+		LastError:           stringOrEmpty(w.lastError.Load()),
 	}
 }
 
@@ -279,21 +300,33 @@ func (w *asyncWriter) run() {
 			return
 		}
 
-		// Keep the failed batch and retry it after reconnecting. The batch may
-		// have been written partly, so a retry can duplicate records.
-		for err := w.send(b); err != nil; {
+		// Keep the failed batch and retry it after reconnecting, unless it uses
+		// up Config.MaxBatchRetries. The batch may have been written partly, so
+		// a retry can duplicate records.
+		sent := false
+		for attempt := 0; ; attempt++ {
+			err := w.send(b)
+			if err == nil {
+				sent = true
+				break
+			}
 			if w.aborted.Load() {
 				w.abandon(b, carry)
 				return
 			}
 			w.reportFailure(err, b)
+			if limit := w.rc.MaxBatchRetries; limit > 0 && attempt >= limit {
+				w.giveUp(b, err)
+				break
+			}
 			if !w.sleepBackoff() {
 				w.abandon(b, carry)
 				return
 			}
-			err = w.send(b)
 		}
-		w.markSent(b)
+		if sent {
+			w.markSent(b)
+		}
 	}
 }
 
@@ -319,12 +352,13 @@ func (b *batch) add(rec []byte) {
 func (w *asyncWriter) buildBatch(carry []byte) (b *batch, leftover []byte, ok bool) {
 	b = &batch{}
 	if carry != nil {
-		b.add(carry)
+		b.add(carry) // already counted as in flight
 	} else {
 		rec, got := w.queue.pop(-1)
 		if !got {
 			return nil, nil, false
 		}
+		w.take(rec)
 		b.add(rec)
 	}
 
@@ -347,6 +381,7 @@ func (w *asyncWriter) buildBatch(carry []byte) (b *batch, leftover []byte, ok bo
 			// requested, or there is nothing left to drain.
 			break
 		}
+		w.take(rec)
 		// A single record may exceed MaxBatchBytes; it is sent on its own.
 		if b.bytes+len(rec) > w.rc.MaxBatchBytes {
 			leftover = rec
@@ -356,6 +391,12 @@ func (w *asyncWriter) buildBatch(carry []byte) (b *batch, leftover []byte, ok bo
 	}
 	w.flushNow.Store(false)
 	return b, leftover, true
+}
+
+// take accounts for a record that the worker has taken out of the queue and
+// holds until it is written or discarded.
+func (w *asyncWriter) take(rec []byte) {
+	w.inFlightBytes.Add(int64(len(rec)))
 }
 
 // send connects if necessary and writes the whole batch.
@@ -405,15 +446,24 @@ func (w *asyncWriter) ensureConn() (net.Conn, error) {
 	return conn, nil
 }
 
-// watchConn reads from the connection for as long as it is open. Logstash never
-// sends anything back, so a read can only return because the peer went away:
-// it closed the connection, or the connection was reset. Data written to such
-// a connection is accepted by the local kernel but never delivered, and a
-// single later write would not notice, so the connection is dropped as soon as
-// the peer's close arrives. The next batch then goes out over a new one.
+// watchConn reads from the connection for as long as it is open, so that the
+// peer's close is noticed while the connection is idle. It is a risk
+// reduction, not a delivery guarantee.
 //
-// Closing the connection locally also ends the read, so the watcher stops with
-// the connection and never outlives it.
+// Logstash's TCP input is not expected to send anything back, so a read can
+// only return because the peer went away: it closed the connection, the
+// connection was reset, or it closed its own write side. Without the read
+// this is only learned from a write: the first write after the peer closed is
+// still accepted by the local kernel, and a later one fails, so one batch can
+// be lost. Dropping the connection as soon as the close arrives shortens that
+// window; it cannot close it. A batch that is being written while the peer
+// closes may still be lost, and a write that returns nil never says whether
+// the peer received the data.
+//
+// The connection is also dropped when the peer only half-closes it, and any
+// data the peer does send is discarded. Closing the connection locally ends
+// the read as well, so the watcher stops with the connection and never
+// outlives it.
 func (w *asyncWriter) watchConn(conn net.Conn) {
 	buf := make([]byte, 256)
 	for {
@@ -460,8 +510,12 @@ func (w *asyncWriter) setLastError(err error) {
 
 // onError queues a dial or write failure for Config.OnError. It never waits:
 // a callback that is slower than the failures arrive misses some of them, which
-// is counted in Stats.ErrorsDropped, rather than stalling the worker.
+// is counted in Stats.ErrorsDropped, rather than stalling the worker. Without
+// a callback there is nothing to deliver, and nothing is counted as dropped.
 func (w *asyncWriter) onError(err error) {
+	if w.errCh == nil {
+		return
+	}
 	select {
 	case w.errCh <- err:
 	default:
@@ -531,41 +585,60 @@ func (w *asyncWriter) markSent(b *batch) {
 	w.sentBytes.Add(uint64(b.bytes))
 	w.sentBatches.Add(1)
 	w.backoff.reset()
+	w.inFlightBytes.Add(-int64(b.bytes))
 	w.progress.add(uint64(len(b.recs)), 0)
+}
+
+// giveUp discards a batch that has used up Config.MaxBatchRetries. The whole
+// batch goes, because a retry may have written part of it and the records
+// cannot be told apart.
+func (w *asyncWriter) giveUp(b *batch, last error) {
+	err := fmt.Errorf("%w: giving up on a batch of %d records after %d retries: %w",
+		ErrRetriesExhausted, len(b.recs), w.rc.MaxBatchRetries, last)
+	w.droppedAfterRetries.Add(uint64(len(b.recs)))
+	w.droppedBytes.Add(uint64(b.bytes))
+	w.inFlightBytes.Add(-int64(b.bytes))
+	w.progress.add(0, uint64(len(b.recs)))
+	w.setLastError(err)
+	w.onError(err)
 }
 
 // abandon accounts for the batch in flight and everything still queued as
 // discarded.
 func (w *asyncWriter) abandon(b *batch, carry []byte) {
-	n := uint64(len(b.recs))
+	n, bytes := uint64(len(b.recs)), uint64(b.bytes)
 	if carry != nil {
-		n++
+		n, bytes = n+1, bytes+uint64(len(carry))
 	}
-	n += uint64(w.queue.discard())
+	w.inFlightBytes.Add(-int64(bytes))
+	qn, qb := w.queue.discard()
+	n, bytes = n+uint64(qn), bytes+uint64(qb)
 	w.droppedShutdown.Add(n)
+	w.droppedBytes.Add(bytes)
 	w.progress.add(0, n)
 }
 
 // copyRecord returns p as a complete line: a copy of its content, without any
 // trailing line breaks, followed by exactly one '\n'.
 //
-// The second result is false when the record exceeds max. The first result is
-// nil for an empty record.
-func copyRecord(p []byte, max int) (rec []byte, ok bool) {
+// size is the length of that line. The third result is false when the record
+// exceeds max. The first result is nil for an empty record.
+func copyRecord(p []byte, max int) (rec []byte, size int, ok bool) {
 	end := len(p)
 	for end > 0 && (p[end-1] == '\n' || p[end-1] == '\r') {
 		end--
 	}
+	size = end + 1
 	if end == 0 {
-		return nil, true
+		return nil, size, true
 	}
-	if end+1 > max {
-		return nil, false
+	if size > max {
+		return nil, size, false
 	}
-	rec = make([]byte, end+1)
+	rec = make([]byte, size)
 	copy(rec, p[:end])
 	rec[end] = '\n'
-	return rec, true
+	return rec, size, true
 }
 
 // progressTracker counts how many queued records were written and how many

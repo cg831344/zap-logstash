@@ -38,6 +38,10 @@ type Stats struct {
 	// could drain them.
 	DroppedShutdown uint64
 
+	// DroppedAfterRetries counts records discarded because their batch used up
+	// Config.MaxBatchRetries. It stays at 0 while retries are unlimited.
+	DroppedAfterRetries uint64
+
 	// Reconnects counts dial attempts made after the initial connection
 	// attempt, i.e. retries after a failed dial or a lost connection.
 	Reconnects uint64
@@ -51,7 +55,8 @@ type Stats struct {
 	RetriedBatches uint64
 
 	// ErrorsDropped counts failures that were not passed to Config.OnError
-	// because the callback was still busy with earlier ones.
+	// because the callback was still busy with earlier ones. Without a callback
+	// it stays at 0.
 	ErrorsDropped uint64
 
 	// QueueLength is the number of records waiting in the queue. It excludes
@@ -60,6 +65,27 @@ type Stats struct {
 
 	// QueueCapacity is the configured QueueSize.
 	QueueCapacity int
+
+	// QueueBytes is the total size of the records waiting in the queue, line
+	// endings included. Like QueueLength it excludes the records the worker
+	// has taken out; see InFlightBytes.
+	QueueBytes uint64
+
+	// QueueCapacityBytes is the configured MaxQueueBytes.
+	QueueCapacityBytes int64
+
+	// InFlightBytes is the size of the records the worker has taken out of the
+	// queue and not yet written or discarded: the batch being assembled,
+	// written or retried, and one record waiting to start the next batch. It is
+	// bounded by MaxBatchBytes plus two records, so it is not part of the
+	// queue's budget.
+	InFlightBytes uint64
+
+	// DroppedBytes is the total size of the records counted by DroppedQueueFull,
+	// DroppedOldest, DroppedOversize, DroppedShutdown and DroppedAfterRetries.
+	// Records counted by DroppedClosed are rejected before their size is known
+	// and are not included.
+	DroppedBytes uint64
 
 	// Connected reports whether a TCP connection is currently established.
 	Connected bool

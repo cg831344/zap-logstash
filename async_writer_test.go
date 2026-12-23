@@ -264,6 +264,198 @@ func TestQueueFullBlockTimesOut(t *testing.T) {
 	}
 }
 
+func TestQueueByteLimitDropsNewest(t *testing.T) {
+	// Ten records of 1000 bytes fit the budget; QueueSize is far from reached,
+	// so only the bytes can stop a record.
+	const inFlight, budget, recordSize = 4, 10_000, 1000
+	g := newGatedClient(t, 100, inFlight, func(cfg *Config) { cfg.MaxQueueBytes = budget })
+
+	for i := 0; i < 12; i++ {
+		writeRaw(t, g.Client, paddedRecord(t, 100+i, recordSize))
+	}
+
+	s := g.Stats()
+	if s.DroppedQueueFull != 2 || s.Enqueued != inFlight+10 {
+		t.Fatalf("unexpected drop counters: %+v", s)
+	}
+	if s.QueueLength != 10 || s.QueueBytes != budget || s.QueueCapacityBytes != budget {
+		t.Fatalf("unexpected queue usage: %+v", s)
+	}
+	if s.DroppedBytes != 2*recordSize {
+		t.Fatalf("DroppedBytes = %d, want %d", s.DroppedBytes, 2*recordSize)
+	}
+
+	g.gate.open()
+	if err := g.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	// The first ten queued records arrived, whole.
+	lines := g.srv.waitLines(t, inFlight+10, 5*time.Second)
+	want := []int{0, 1, 2, 3}
+	for i := 0; i < 10; i++ {
+		want = append(want, 100+i)
+	}
+	expectIDs(t, lines, want...)
+}
+
+func TestQueueByteLimitDropOldestEvictsSeveral(t *testing.T) {
+	const inFlight, budget = 4, 4000
+	g := newGatedClient(t, 100, inFlight, func(cfg *Config) {
+		cfg.QueueFullPolicy = QueueFullDropOldest
+		cfg.MaxQueueBytes = budget
+	})
+	for i := 0; i < 3; i++ {
+		writeRaw(t, g.Client, paddedRecord(t, 10+i, 1000)) // 3000 bytes queued
+	}
+	// Two records have to go before this one fits: 1000 + 2500 is within the
+	// budget, 2000 + 2500 is not.
+	writeRaw(t, g.Client, paddedRecord(t, 99, 2500))
+
+	s := g.Stats()
+	if s.DroppedOldest != 2 || s.DroppedQueueFull != 0 || s.DroppedBytes != 2000 {
+		t.Fatalf("unexpected drop counters: %+v", s)
+	}
+	if s.QueueLength != 2 || s.QueueBytes != 3500 {
+		t.Fatalf("unexpected queue usage: %+v", s)
+	}
+
+	g.gate.open()
+	if err := g.Sync(); !errors.Is(err, ErrSyncDropped) {
+		t.Fatalf("Sync = %v, want ErrSyncDropped for the evicted records", err)
+	}
+	lines := g.srv.waitLines(t, inFlight+2, 5*time.Second)
+	expectIDs(t, lines, 0, 1, 2, 3, 12, 99)
+}
+
+func TestQueueByteLimitBlockTimesOut(t *testing.T) {
+	const inFlight, budget, timeout = 4, 2000, 60 * time.Millisecond
+	g := newGatedClient(t, 100, inFlight, func(cfg *Config) {
+		cfg.QueueFullPolicy = QueueFullBlock
+		cfg.MaxQueueBytes = budget
+		cfg.EnqueueTimeout = timeout
+	})
+	writeRaw(t, g.Client, paddedRecord(t, 10, 1500))
+
+	// The queue has 99 free slots, but a second record of this size does not
+	// fit the budget while the worker is held back.
+	rec := paddedRecord(t, 99, 1500)
+	start := time.Now()
+	n, err := g.WriteSyncer().Write(rec)
+	if err != nil || n != len(rec) {
+		t.Fatalf("a timed-out block must still report the record as written, got %d, %v", n, err)
+	}
+	if elapsed := time.Since(start); elapsed < timeout {
+		t.Fatalf("Write returned after %v, before EnqueueTimeout %v", elapsed, timeout)
+	}
+	if s := g.Stats(); s.DroppedQueueFull != 1 || s.Enqueued != inFlight+1 || s.QueueBytes != 1500 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+
+	g.gate.open()
+	if err := g.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	for _, id := range ids(t, g.srv.waitLines(t, inFlight+1, 5*time.Second)) {
+		if id == 99 {
+			t.Fatalf("the record dropped after the timeout was sent")
+		}
+	}
+}
+
+func TestRecordAboveMaxQueueBytesIsDropped(t *testing.T) {
+	// A record can be within MaxRecordBytes and still be too large for the
+	// queue. Block must not wait for room that can never appear.
+	c, srv := newTestClient(t, func(cfg *Config) {
+		cfg.MaxQueueBytes = 500
+		cfg.QueueFullPolicy = QueueFullBlock
+		cfg.EnqueueTimeout = time.Minute
+	})
+
+	rec := paddedRecord(t, 1, 501)
+	start := time.Now()
+	n, err := c.WriteSyncer().Write(rec)
+	if err != nil || n != len(rec) {
+		t.Fatalf("Write = %d, %v, want %d, <nil>", n, err, len(rec))
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("a record above the byte budget blocked for %v", elapsed)
+	}
+	writeRaw(t, c, paddedRecord(t, 2, 500)) // exactly the budget
+
+	if err := c.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	s := c.Stats()
+	if s.DroppedOversize != 1 || s.Enqueued != 1 || s.SentRecords != 1 || s.DroppedBytes != 501 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+	expectIDs(t, srv.waitLines(t, 1, 5*time.Second), 2)
+}
+
+func TestStatsTrackBytes(t *testing.T) {
+	const inFlight, queued, recordSize = 4, 10, 1000
+	g := newGatedClient(t, 100, inFlight, func(cfg *Config) { cfg.MaxQueueBytes = 1 << 20 })
+	for i := 0; i < queued; i++ {
+		writeRaw(t, g.Client, paddedRecord(t, inFlight+i, recordSize))
+	}
+
+	// The worker holds the in-flight batch; the rest waits in the queue. The
+	// in-flight records are the short ones newGatedClient queued.
+	inFlightBytes := 0
+	for i := 0; i < inFlight; i++ {
+		inFlightBytes += len(record(i))
+	}
+	s := g.Stats()
+	if s.QueueLength != queued || s.QueueBytes != queued*recordSize {
+		t.Fatalf("unexpected queue usage: %+v", s)
+	}
+	if s.InFlightBytes != uint64(inFlightBytes) {
+		t.Fatalf("InFlightBytes = %d, want %d", s.InFlightBytes, inFlightBytes)
+	}
+	if s.QueueCapacityBytes != 1<<20 || s.DroppedBytes != 0 {
+		t.Fatalf("unexpected byte counters: %+v", s)
+	}
+
+	g.gate.open()
+	if err := g.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	s = g.Stats()
+	if s.QueueBytes != 0 || s.InFlightBytes != 0 {
+		t.Fatalf("bytes were left behind after everything was sent: %+v", s)
+	}
+	if s.SentBytes != uint64(inFlightBytes+queued*recordSize) {
+		t.Fatalf("SentBytes = %d, want %d", s.SentBytes, inFlightBytes+queued*recordSize)
+	}
+}
+
+func TestStatsBytesAfterShutdownDiscard(t *testing.T) {
+	const inFlight, queued, recordSize = 4, 10, 1000
+	g := newGatedClient(t, 100, inFlight, func(cfg *Config) {
+		cfg.ShutdownTimeout = 100 * time.Millisecond
+		cfg.MaxQueueBytes = 1 << 20
+	})
+	for i := 0; i < queued; i++ {
+		writeRaw(t, g.Client, paddedRecord(t, inFlight+i, recordSize))
+	}
+	if err := g.Close(); !errors.Is(err, ErrCloseTimeout) {
+		t.Fatalf("Close = %v, want ErrCloseTimeout", err)
+	}
+
+	// The batch in flight and the queue are both discarded and both counted.
+	inFlightBytes := 0
+	for i := 0; i < inFlight; i++ {
+		inFlightBytes += len(record(i))
+	}
+	s := g.Stats()
+	if s.DroppedShutdown != inFlight+queued || s.DroppedBytes != uint64(inFlightBytes+queued*recordSize) {
+		t.Fatalf("unexpected drop counters: %+v", s)
+	}
+	if s.QueueBytes != 0 || s.InFlightBytes != 0 {
+		t.Fatalf("bytes were left behind after the discard: %+v", s)
+	}
+}
+
 func TestBatchSentWhenFull(t *testing.T) {
 	dial, writes := pipeConn(t)
 	c, _ := newTestClient(t, func(cfg *Config) {
@@ -424,18 +616,18 @@ func TestRecordQueuePolicies(t *testing.T) {
 	rec := func(i int) []byte { return []byte(fmt.Sprintf("%d\n", i)) }
 
 	t.Run("drop newest keeps the queue unchanged", func(t *testing.T) {
-		q := newRecordQueue(2)
-		if got := q.put(rec(1), QueueFullDropNewest, 0); got != putOK {
+		q := newTestQueue(2)
+		if got := q.put(rec(1), QueueFullDropNewest, 0).result; got != putOK {
 			t.Fatalf("put = %v", got)
 		}
-		if got := q.put(rec(2), QueueFullDropNewest, 0); got != putOK {
+		if got := q.put(rec(2), QueueFullDropNewest, 0).result; got != putOK {
 			t.Fatalf("put = %v", got)
 		}
-		if got := q.put(rec(3), QueueFullDropNewest, 0); got != putFull {
+		if got := q.put(rec(3), QueueFullDropNewest, 0).result; got != putFull {
 			t.Fatalf("put on a full queue = %v, want putFull", got)
 		}
-		if q.len() != 2 {
-			t.Fatalf("len = %d, want 2", q.len())
+		if got := queued(q); got != 2 {
+			t.Fatalf("len = %d, want 2", got)
 		}
 		for _, want := range []string{"1\n", "2\n"} {
 			got, ok := q.pop(0)
@@ -446,14 +638,15 @@ func TestRecordQueuePolicies(t *testing.T) {
 	})
 
 	t.Run("drop oldest evicts the oldest record", func(t *testing.T) {
-		q := newRecordQueue(2)
+		q := newTestQueue(2)
 		q.put(rec(1), QueueFullDropOldest, 0)
 		q.put(rec(2), QueueFullDropOldest, 0)
-		if got := q.put(rec(3), QueueFullDropOldest, 0); got != putEvicted {
-			t.Fatalf("put on a full queue = %v, want putEvicted", got)
+		out := q.put(rec(3), QueueFullDropOldest, 0)
+		if out.result != putEvicted || out.evicted != 1 || out.evictedBytes != 2 {
+			t.Fatalf("put on a full queue = %+v, want one record of 2 bytes evicted", out)
 		}
-		if q.len() != 2 {
-			t.Fatalf("len = %d, want 2", q.len())
+		if got := queued(q); got != 2 {
+			t.Fatalf("len = %d, want 2", got)
 		}
 		for _, want := range []string{"2\n", "3\n"} {
 			got, _ := q.pop(0)
@@ -464,10 +657,10 @@ func TestRecordQueuePolicies(t *testing.T) {
 	})
 
 	t.Run("block resumes when a record is taken out", func(t *testing.T) {
-		q := newRecordQueue(1)
+		q := newTestQueue(1)
 		q.put(rec(1), QueueFullBlock, 0)
 		done := make(chan putResult, 1)
-		go func() { done <- q.put(rec(2), QueueFullBlock, 5*time.Second) }()
+		go func() { done <- q.put(rec(2), QueueFullBlock, 5*time.Second).result }()
 		select {
 		case got := <-done:
 			t.Fatalf("put returned %v while the queue was full", got)
@@ -487,10 +680,10 @@ func TestRecordQueuePolicies(t *testing.T) {
 	})
 
 	t.Run("block is released by close", func(t *testing.T) {
-		q := newRecordQueue(1)
+		q := newTestQueue(1)
 		q.put(rec(1), QueueFullBlock, 0)
 		done := make(chan putResult, 1)
-		go func() { done <- q.put(rec(2), QueueFullBlock, time.Minute) }()
+		go func() { done <- q.put(rec(2), QueueFullBlock, time.Minute).result }()
 		time.Sleep(20 * time.Millisecond)
 		q.close()
 
@@ -509,25 +702,156 @@ func TestRecordQueuePolicies(t *testing.T) {
 		if _, ok := q.pop(0); ok {
 			t.Fatalf("an empty closed queue must not return records")
 		}
-		if got := q.put(rec(3), QueueFullDropNewest, 0); got != putClosed {
+		if got := q.put(rec(3), QueueFullDropNewest, 0).result; got != putClosed {
 			t.Fatalf("put after close = %v, want putClosed", got)
 		}
 	})
 
 	t.Run("pop times out", func(t *testing.T) {
-		q := newRecordQueue(1)
+		q := newTestQueue(1)
 		if _, ok := q.pop(20 * time.Millisecond); ok {
 			t.Fatalf("pop returned a record from an empty queue")
 		}
 	})
 
 	t.Run("discard empties the queue", func(t *testing.T) {
-		q := newRecordQueue(4)
+		q := newTestQueue(4)
 		for i := 0; i < 3; i++ {
 			q.put(rec(i), QueueFullDropNewest, 0)
 		}
-		if n := q.discard(); n != 3 || q.len() != 0 {
-			t.Fatalf("discard = %d, len = %d", n, q.len())
+		if n, bytes := q.discard(); n != 3 || bytes != 6 || queued(q) != 0 {
+			t.Fatalf("discard = %d records, %d bytes; len = %d", n, bytes, queued(q))
+		}
+		// The budget is free again afterwards.
+		if got := q.put(rec(9), QueueFullDropNewest, 0).result; got != putOK {
+			t.Fatalf("put after discard = %v", got)
+		}
+	})
+}
+
+// newTestQueue returns a queue that is only limited by the number of records.
+func newTestQueue(capacity int) *recordQueue {
+	return newRecordQueue(capacity, 1<<30)
+}
+
+func queued(q *recordQueue) int {
+	n, _ := q.usage()
+	return n
+}
+
+func TestRecordQueueByteBudget(t *testing.T) {
+	// Ten records of 1000 bytes fit by count; the budget only allows a total
+	// of 2500.
+	const budget = 2500
+	sized := func(id int) []byte { return paddedRecord(t, id, 1000) }
+
+	t.Run("drop newest keeps the queue unchanged", func(t *testing.T) {
+		q := newRecordQueue(10, budget)
+		for i := 0; i < 2; i++ {
+			q.put(sized(i), QueueFullDropNewest, 0)
+		}
+		out := q.put(sized(2), QueueFullDropNewest, 0)
+		if out.result != putFull || out.evicted != 0 {
+			t.Fatalf("put over the budget = %+v, want putFull", out)
+		}
+		if n, b := q.usage(); n != 2 || b != 2000 {
+			t.Fatalf("queue holds %d records of %d bytes, want 2 of 2000", n, b)
+		}
+	})
+
+	t.Run("drop oldest evicts until the new record fits", func(t *testing.T) {
+		q := newRecordQueue(10, budget)
+		for i := 0; i < 2; i++ {
+			q.put(sized(i), QueueFullDropOldest, 0)
+		}
+		// 2000 + 1000 is over the budget, so one record has to go.
+		out := q.put(sized(9), QueueFullDropOldest, 0)
+		if out.result != putEvicted || out.evicted != 1 || out.evictedBytes != 1000 {
+			t.Fatalf("put over the budget = %+v, want one record of 1000 bytes evicted", out)
+		}
+		if n, b := q.usage(); n != 2 || b != 2000 {
+			t.Fatalf("queue holds %d records of %d bytes, want 2 of 2000", n, b)
+		}
+		for _, id := range []int{1, 9} {
+			rec, _ := q.pop(0)
+			if got := ids(t, []string{string(rec)})[0]; got != id {
+				t.Fatalf("popped record %d, want %d", got, id)
+			}
+		}
+	})
+
+	t.Run("drop oldest evicts several records for one large one", func(t *testing.T) {
+		q := newRecordQueue(10, budget)
+		for i := 0; i < 2; i++ {
+			q.put(sized(i), QueueFullDropOldest, 0)
+		}
+		out := q.put(paddedRecord(t, 9, 2500), QueueFullDropOldest, 0)
+		// Both queued records have to go before the 2500-byte record fits.
+		if out.result != putEvicted || out.evicted != 2 || out.evictedBytes != 2000 {
+			t.Fatalf("put = %+v, want two records of 2000 bytes evicted", out)
+		}
+		if n, b := q.usage(); n != 1 || b != 2500 {
+			t.Fatalf("queue holds %d records of %d bytes, want 1 of 2500", n, b)
+		}
+	})
+
+	t.Run("block waits for bytes, not only for a free slot", func(t *testing.T) {
+		q := newRecordQueue(10, budget)
+		q.put(paddedRecord(t, 1, 2000), QueueFullBlock, 0) // one record out of ten
+		done := make(chan putResult, 1)
+		go func() { done <- q.put(paddedRecord(t, 2, 1000), QueueFullBlock, 5*time.Second).result }()
+		select {
+		case got := <-done:
+			t.Fatalf("put returned %v while the budget was used up", got)
+		case <-time.After(50 * time.Millisecond):
+		}
+		q.pop(0)
+		select {
+		case got := <-done:
+			if got != putOK {
+				t.Fatalf("put = %v, want putOK", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("put did not resume once bytes were freed")
+		}
+	})
+
+	t.Run("a record above the budget is rejected at once", func(t *testing.T) {
+		for _, policy := range []QueueFullPolicy{QueueFullDropNewest, QueueFullBlock, QueueFullDropOldest} {
+			q := newRecordQueue(10, budget)
+			start := time.Now()
+			out := q.put(paddedRecord(t, 1, budget+1), policy, time.Minute)
+			if out.result != putOversize {
+				t.Fatalf("%s: put = %+v, want putOversize", policy, out)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Fatalf("%s: a record that can never fit was waited for (%v)", policy, elapsed)
+			}
+			if n, _ := q.usage(); n != 0 {
+				t.Fatalf("%s: the queue holds %d records", policy, n)
+			}
+		}
+		// Exactly the budget is allowed.
+		q := newRecordQueue(10, budget)
+		if out := q.put(paddedRecord(t, 1, budget), QueueFullDropNewest, 0); out.result != putOK {
+			t.Fatalf("put of a record as large as the budget = %+v", out)
+		}
+	})
+
+	t.Run("the byte count follows the records out", func(t *testing.T) {
+		q := newRecordQueue(10, budget)
+		for i := 0; i < 2; i++ {
+			q.put(sized(i), QueueFullDropNewest, 0)
+		}
+		q.pop(0)
+		if n, b := q.usage(); n != 1 || b != 1000 {
+			t.Fatalf("queue holds %d records of %d bytes after a pop, want 1 of 1000", n, b)
+		}
+		if _, b := q.discard(); b != 1000 {
+			t.Fatalf("discard reported %d bytes, want 1000", b)
+		}
+		if n, b := q.usage(); n != 0 || b != 0 {
+			t.Fatalf("queue holds %d records of %d bytes after discard", n, b)
 		}
 	})
 }

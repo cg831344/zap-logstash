@@ -78,6 +78,7 @@ var queueFullPolicies = map[QueueFullPolicy]struct{}{
 // Default values of the numeric and duration fields of Config.
 const (
 	DefaultQueueSize            = 10000
+	DefaultMaxQueueBytes        = 64 << 20 // 64 MiB
 	DefaultBatchSize            = 100
 	DefaultMaxBatchBytes        = 256 * 1024
 	DefaultFlushInterval        = time.Second
@@ -125,6 +126,12 @@ type Config struct {
 	// PromoteFields lists dynamic field keys that are written to the JSON root
 	// instead of being handled according to FieldMode. Keep the list small and
 	// stable, and define the keys in the Elasticsearch mapping up front.
+	//
+	// Only a top-level field is matched. A field of the same name that follows
+	// a zap.Namespace belongs to that namespace and is left where it is:
+	//
+	//	logger.Info("r", zap.String("trace_id", id))                          // promoted
+	//	logger.Info("r", zap.Namespace("http"), zap.String("trace_id", id)) // not promoted
 	PromoteFields []string
 
 	// ExcludeFields lists dynamic field keys that are never written. Matching
@@ -144,7 +151,20 @@ type Config struct {
 	// Default: 10000.
 	QueueSize int
 
-	// QueueFullPolicy selects the behaviour when the queue is full.
+	// MaxQueueBytes is the memory budget of the queue: the largest total size
+	// of the records waiting in it, line endings included. A record that does
+	// not fit is handled exactly like one that finds QueueSize records queued,
+	// according to QueueFullPolicy. A single record that is larger than
+	// MaxQueueBytes can never fit; it is dropped at once and counted in
+	// Stats.DroppedOversize, whatever the policy.
+	//
+	// The budget bounds memory, not throughput: it only comes before QueueSize
+	// when the average record is larger than MaxQueueBytes divided by QueueSize.
+	// Default: 64 MiB.
+	MaxQueueBytes int64
+
+	// QueueFullPolicy selects the behaviour when the queue is full, by record
+	// count or by bytes.
 	// Default: QueueFullDropNewest.
 	QueueFullPolicy QueueFullPolicy
 
@@ -194,13 +214,38 @@ type Config struct {
 	// goroutine. It never holds up sending: while it is busy, further failures
 	// are dropped and counted in Stats.ErrorsDropped. It must not log through a
 	// logger that uses this client.
+	//
+	// Calls are made one at a time, in order. A callback that blocks forever
+	// holds back every later failure and keeps its goroutine alive for as long
+	// as the process runs, even after Close; keep it quick, for example by
+	// handing the error to a channel or a metrics counter.
 	OnError func(error)
+
+	// MaxBatchRetries caps how often a batch that could not be written is sent
+	// again before it is discarded; the first attempt does not count. A value
+	// of 1 lets every batch fail twice. Once the cap is reached the whole batch
+	// is dropped, counted in Stats.DroppedAfterRetries and passed to OnError
+	// with an error that wraps ErrRetriesExhausted.
+	//
+	// A cap trades completeness for the absence of head-of-line blocking: while
+	// Logstash is unreachable, every batch uses up its retries, so an outage
+	// longer than the retry window costs the records logged during it. Default:
+	// 0, which retries until Close stops the worker.
+	MaxBatchRetries int
 
 	// ShutdownTimeout bounds the drain performed by Close. Default: 5s.
 	ShutdownTimeout time.Duration
 
 	// SyncTimeout bounds Sync. Default: 5s.
 	SyncTimeout time.Duration
+
+	// DisableExitSync turns off the Sync that the core performs after an entry
+	// above error level (dpanic, panic or fatal), which sends what has been
+	// queued so far because the process may be about to stop. The sync waits
+	// up to SyncTimeout, so a fatal log call can take that long while Logstash
+	// is unreachable; with this set, the call returns at once and the records
+	// may be lost if the process then exits. Default: false, the sync stays on.
+	DisableExitSync bool
 }
 
 // DefaultConfig returns a Config with every default set explicitly.
@@ -210,6 +255,7 @@ func DefaultConfig() Config {
 		FieldsKey:            DefaultFieldsKey,
 		Level:                zapcore.InfoLevel,
 		QueueSize:            DefaultQueueSize,
+		MaxQueueBytes:        DefaultMaxQueueBytes,
 		QueueFullPolicy:      QueueFullDropNewest,
 		EnqueueTimeout:       DefaultEnqueueTimeout,
 		BatchSize:            DefaultBatchSize,
@@ -243,6 +289,12 @@ func DefaultConfig() Config {
 // "message" and may only be left empty or set to those values. EncodeLevel is
 // always upper-case, SkipLineEnding and LineEnding are ignored, because the
 // records are always single JSON lines.
+//
+// EncodeDuration applies in every field mode, so that a time.Duration reads
+// the same whether it is promoted, inlined into the message or nested. Unlike
+// Zap's own default, durations are written as Go strings ("1.5s") rather than
+// as nanoseconds, which keeps the message readable; set it to
+// zapcore.NanosDurationEncoder for numbers.
 func DefaultEncoderConfig() zapcore.EncoderConfig {
 	return zapcore.EncoderConfig{
 		TimeKey:        KeyTimestamp,
@@ -250,7 +302,7 @@ func DefaultEncoderConfig() zapcore.EncoderConfig {
 		MessageKey:     KeyMessage,
 		EncodeLevel:    zapcore.CapitalLevelEncoder,
 		EncodeTime:     zapcore.RFC3339NanoTimeEncoder,
-		EncodeDuration: zapcore.NanosDurationEncoder,
+		EncodeDuration: zapcore.StringDurationEncoder,
 		EncodeCaller:   zapcore.ShortCallerEncoder,
 		EncodeName:     zapcore.FullNameEncoder,
 		LineEnding:     "\n",
@@ -262,6 +314,17 @@ func configError(field, msg string) error {
 }
 
 func positiveInt(v, def int, field string) (int, error) {
+	switch {
+	case v < 0:
+		return 0, configError(field, "must not be negative")
+	case v == 0:
+		return def, nil
+	default:
+		return v, nil
+	}
+}
+
+func positiveInt64(v, def int64, field string) (int64, error) {
 	switch {
 	case v < 0:
 		return 0, configError(field, "must not be negative")
@@ -473,6 +536,15 @@ func (c Config) resolve() (*resolvedConfig, error) {
 			return nil, err
 		}
 		*v.dst = n
+	}
+	maxQueueBytes, err := positiveInt64(c.MaxQueueBytes, DefaultMaxQueueBytes, "MaxQueueBytes")
+	if err != nil {
+		return nil, err
+	}
+	rc.MaxQueueBytes = maxQueueBytes
+	// Zero is the unlimited default, not a missing value.
+	if c.MaxBatchRetries < 0 {
+		return nil, configError("MaxBatchRetries", "must not be negative")
 	}
 	for _, v := range []struct {
 		name string
