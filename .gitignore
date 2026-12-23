@@ -1,0 +1,17 @@
+# Binaries built by `go build` or `go test -c`.
+*.exe
+*.exe~
+*.test
+*.out
+/zap-logstash
+/examples/basic/basic
+
+# Coverage and profiling output.
+*.prof
+coverage.txt
+
+# Local configuration and IDE files.
+.env
+.idea/
+.vscode/
+.DS_Store

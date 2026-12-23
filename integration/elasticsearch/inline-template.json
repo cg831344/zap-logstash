@@ -1,0 +1,21 @@
+{
+  "index_patterns": ["app-logs-*"],
+  "order": 1,
+  "settings": {
+    "number_of_shards": 1
+  },
+  "mappings": {
+    "_doc": {
+      "dynamic": false,
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "@version":   { "type": "keyword" },
+        "level":      { "type": "keyword" },
+        "appname":    { "type": "keyword" },
+        "hostip":     { "type": "ip" },
+        "trace_id":   { "type": "keyword" },
+        "message":    { "type": "text" }
+      }
+    }
+  }
+}
