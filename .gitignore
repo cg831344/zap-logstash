@@ -5,7 +5,7 @@
 *.out
 /zap-logstash
 /examples/basic/basic
-
+.zcode/
 # Coverage and profiling output.
 *.prof
 coverage.txt

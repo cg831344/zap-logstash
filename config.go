@@ -140,7 +140,7 @@ type Config struct {
 
 	// EncoderConfig customizes the optional parts of the record. Start from
 	// DefaultEncoderConfig and change what you need; see its documentation for
-	// which fields are honored.
+	// which fields are honored and which of them are on by default.
 	EncoderConfig *zapcore.EncoderConfig
 
 	// Level is the minimum level of the core returned by Client.Core when it is
@@ -273,15 +273,22 @@ func DefaultConfig() Config {
 }
 
 // DefaultEncoderConfig returns the encoder settings used when
-// Config.EncoderConfig is nil. Change a copy and pass it in Config to enable
-// optional record fields or to change how values are encoded.
+// Config.EncoderConfig is nil. Change a copy and pass it in Config to leave an
+// optional record field out, to rename it or to change how values are encoded.
+// Start from this function rather than from an empty zapcore.EncoderConfig,
+// which turns every optional field off, because an empty key disables its
+// field.
 //
 // The following fields are honored:
 //
-//   - NameKey, CallerKey, FunctionKey and StacktraceKey name optional fields,
-//     which are omitted while the key is empty. Caller and function require a
-//     logger built with zap.AddCaller(); the stacktrace requires
-//     zap.AddStacktrace. Add their keys to the Elasticsearch mapping.
+//   - NameKey, CallerKey and StacktraceKey are "logger", "caller" and
+//     "stacktrace". A field is written only when the entry carries its value,
+//     which takes a logger named with zap.Logger.Named, zap.AddCaller() or
+//     zap.AddStacktrace; a logger without them writes none of these fields and
+//     collects nothing extra. Set a key to "" to leave the field out. Add the
+//     keys you keep to the Elasticsearch mapping.
+//   - FunctionKey names the function of the call site. It is empty, so the
+//     field is left out; set it to write it, which also takes zap.AddCaller().
 //   - EncodeTime, EncodeDuration, EncodeCaller, EncodeName and
 //     NewReflectedEncoder replace the defaults of the same name.
 //
@@ -300,6 +307,9 @@ func DefaultEncoderConfig() zapcore.EncoderConfig {
 		TimeKey:        KeyTimestamp,
 		LevelKey:       KeyLevel,
 		MessageKey:     KeyMessage,
+		NameKey:        "logger",
+		CallerKey:      "caller",
+		StacktraceKey:  "stacktrace",
 		EncodeLevel:    zapcore.CapitalLevelEncoder,
 		EncodeTime:     zapcore.RFC3339NanoTimeEncoder,
 		EncodeDuration: zapcore.StringDurationEncoder,

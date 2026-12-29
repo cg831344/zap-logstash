@@ -15,6 +15,9 @@
         "hostip":     { "type": "ip" },
         "trace_id":   { "type": "keyword" },
         "message":    { "type": "text" },
+        "caller":     { "type": "keyword" },
+        "logger":     { "type": "keyword" },
+        "stacktrace": { "type": "text" },
         "fields": {
           "type": "object",
           "enabled": false

@@ -343,20 +343,32 @@ logger.Info("m", zap.String("k", "first"), zap.String("k", "second")) // message
 
 #### EncoderConfig
 
-从 `DefaultEncoderConfig()` 出发，修改需要的那几项：
+`NameKey`、`CallerKey`、`StacktraceKey` 默认已开启，分别为 `logger`、`caller`、`stacktrace`，与 Zap 的 `NewProductionEncoderConfig()` 相同。字段只在 entry 带有对应值时才输出：logger 使用了 `zap.Named()`、`zap.AddCaller()` 或 `zap.AddStacktrace()`，记录里才会出现相应的字段。三者都没有用到时，记录内容不变，也不会额外采集任何信息。
 
 ```go
-enc := logstash.DefaultEncoderConfig()
-enc.CallerKey = "caller"
-cfg.EncoderConfig = &enc
-
+// caller 字段直接出现在记录中
 logger := client.NewLogger(zapcore.InfoLevel, zap.AddCaller())
 ```
 
+要关闭字段、改字段名或改值的格式，从 `DefaultEncoderConfig()` 出发修改，再传入 `Config.EncoderConfig`。不要从空的 `zapcore.EncoderConfig` 出发，空的 key 会关闭对应的字段：
+
+```go
+enc := logstash.DefaultEncoderConfig()
+enc.EncodeCaller = zapcore.FullCallerEncoder // 完整路径；默认只保留最后两级目录
+cfg.EncoderConfig = &enc
+```
+
+把某个 key 设为空字符串（例如 `enc.CallerKey = ""`）即可关闭对应的字段。
+
 生效的字段：
 
-- `NameKey`、`CallerKey`、`FunctionKey`、`StacktraceKey`：设置后输出对应的可选字段（`caller` 和 `function` 需要给 logger 加 `zap.AddCaller()`，堆栈需要 `zap.AddStacktrace`）。**这些 key 也要加到 ES Mapping 里。**
+- `NameKey`、`CallerKey`、`StacktraceKey`：默认为 `logger`、`caller`、`stacktrace`，置空即关闭。值分别来自 `zap.Named()`、`zap.AddCaller()`、`zap.AddStacktrace()`。
+- `FunctionKey`：默认为空，不输出函数名；设置后输出，同样需要 `zap.AddCaller()`。
 - `EncodeTime`、`EncodeDuration`、`EncodeCaller`、`EncodeName`、`NewReflectedEncoder`：替换默认的值编码方式。
+
+启用的 key 是记录根节点的保留字段：不能出现在 `PromoteFields` 或 `StaticFields` 中，否则 `New` 返回配置错误；flat 模式下同名的动态字段会留在 `message` 里，不会写到根节点。要在 ES 中按这些字段查询，需要把它们加入 Mapping，见 [Elasticsearch Mapping](#elasticsearch-mapping)。
+
+从 v0.1.x 升级时注意：这三个 key 以前默认为空。升级后，使用了 `zap.Named()`、`zap.AddCaller()` 或 `zap.AddStacktrace()` 的 logger 会在记录里多出相应的字段；ES Mapping 若是 `dynamic: strict`，需要先加上这些字段，否则写入会被拒绝。
 
 固定不变的部分：
 
@@ -572,7 +584,9 @@ cfg.DisableExitSync = true // 默认 false，即保持自动 Sync
 
 ## Elasticsearch Mapping
 
-inline 和 object 模式下，ES Mapping 只需要维护固定的几个字段：`@timestamp`、`level`、`appname`、`hostip`、`message`，以及实际使用时才需要的 `trace_id` 等提升字段和 object 模式下的 `fields`。业务代码新增动态字段不会改变 Mapping。
+inline 和 object 模式下，ES Mapping 只需要维护固定的几个字段：`@timestamp`、`level`、`appname`、`hostip`、`message`，默认开启的可选字段 `caller`、`logger`、`stacktrace`，以及实际使用时才需要的 `trace_id` 等提升字段和 object 模式下的 `fields`。业务代码新增动态字段不会改变 Mapping。
+
+`caller`、`logger`、`stacktrace` 只在 logger 使用了 `zap.AddCaller()`、`zap.Named()`、`zap.AddStacktrace()` 时才会出现在记录里。模板是 `dynamic: false`，不定义的字段不能查询，所以下面的示例和模板文件都定义了这三个字段；用不到时留在 Mapping 里也没有副作用。
 
 ### inline 模式（ES 6.8）
 
@@ -585,7 +599,10 @@ inline 和 object 模式下，ES Mapping 只需要维护固定的几个字段：
       "appname":    { "type": "keyword" },
       "hostip":     { "type": "ip" },
       "trace_id":   { "type": "keyword" },
-      "message":    { "type": "text" }
+      "message":    { "type": "text" },
+      "caller":     { "type": "keyword" },
+      "logger":     { "type": "keyword" },
+      "stacktrace": { "type": "text" }
     }
   }
 }
@@ -615,6 +632,9 @@ curl -X PUT 'http://localhost:9200/_template/app-logs' \
       "hostip":     { "type": "ip" },
       "trace_id":   { "type": "keyword" },
       "message":    { "type": "text" },
+      "caller":     { "type": "keyword" },
+      "logger":     { "type": "keyword" },
+      "stacktrace": { "type": "text" },
       "fields": {
         "type": "object",
         "enabled": false
@@ -651,6 +671,9 @@ ES 6.8 没有 `flattened` 类型，推荐用普通 `object` 加 `enabled: false`
       "hostip":     { "type": "ip" },
       "trace_id":   { "type": "keyword" },
       "message":    { "type": "text" },
+      "caller":     { "type": "keyword" },
+      "logger":     { "type": "keyword" },
+      "stacktrace": { "type": "text" },
       "fields":     { "type": "flattened" }
     }
   }

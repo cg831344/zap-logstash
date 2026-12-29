@@ -103,7 +103,10 @@ func (e *encoder) encodeEntry(ent zapcore.Entry, ctx, fields []zapcore.Field) (*
 		buf.Free()
 		return nil, err
 	}
-	if e.hasMeta {
+	// The meta encoder writes only a value the entry carries: a name, a caller
+	// or a stack. Without any of them it would return an empty object, so the
+	// buffer round trip is skipped.
+	if e.hasMeta && (ent.LoggerName != "" || ent.Caller.Defined || ent.Stack != "") {
 		if err := e.appendEntryBody(buf, e.meta, ent, nil); err != nil {
 			buf.Free()
 			return nil, err

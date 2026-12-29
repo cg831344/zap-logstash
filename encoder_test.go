@@ -758,6 +758,59 @@ func TestEncoderConfig(t *testing.T) {
 	}
 }
 
+func TestEncoderConfigDefaults(t *testing.T) {
+	// The optional keys are on by default, with the names Zap's production
+	// config uses; the function is left out.
+	def := DefaultEncoderConfig()
+	if def.NameKey != "logger" || def.CallerKey != "caller" || def.StacktraceKey != "stacktrace" || def.FunctionKey != "" {
+		t.Fatalf("unexpected default keys: name=%q caller=%q function=%q stacktrace=%q",
+			def.NameKey, def.CallerKey, def.FunctionKey, def.StacktraceKey)
+	}
+
+	// A field is written only when the entry carries its value, so a logger
+	// without a name, zap.AddCaller and zap.AddStacktrace writes none of them.
+	for _, mode := range []FieldMode{FieldModeInline, FieldModeObject, FieldModeFlat} {
+		cfg := baseConfig()
+		cfg.FieldMode = mode
+		m := decodeLine(t, encodeLine(t, cfg, entry(zapcore.InfoLevel, "m"), nil, nil))
+		for _, k := range []string{"logger", "caller", "func", "stacktrace"} {
+			if _, ok := m[k]; ok {
+				t.Fatalf("%s: %q written without a value: %v", mode, k, m)
+			}
+		}
+	}
+
+	// With the values on the entry, the default config writes them under the
+	// default keys, after the message.
+	ent := entry(zapcore.ErrorLevel, "boom")
+	ent.LoggerName = "srv"
+	ent.Caller = zapcore.EntryCaller{Defined: true, PC: 1, File: "/a/b/c.go", Line: 42, Function: "pkg.F"}
+	ent.Stack = "goroutine 1:\n..."
+	want := `{"@timestamp":"2026-12-23T15:00:00+08:00","level":"ERROR","appname":"order-service","hostip":"172.16.1.10","message":"boom","logger":"srv","caller":"b/c.go:42","stacktrace":"goroutine 1:\n..."}`
+	if line := encodeLine(t, baseConfig(), ent, nil, nil); strings.TrimSuffix(line, "\n") != want {
+		t.Fatalf("unexpected line:\n%s", line)
+	}
+
+	// An empty key leaves its field out.
+	enc := DefaultEncoderConfig()
+	enc.CallerKey = ""
+	cfg := baseConfig()
+	cfg.EncoderConfig = &enc
+	m := decodeLine(t, encodeLine(t, cfg, ent, nil, nil))
+	if _, ok := m["caller"]; ok || m["logger"] != "srv" || m["stacktrace"] != ent.Stack {
+		t.Fatalf("caller present = %v, logger = %v, stacktrace = %v", ok, m["logger"], m["stacktrace"])
+	}
+
+	// The enabled keys are reserved at the root: in flat mode a dynamic field
+	// of the same name stays out of the root.
+	cfg = baseConfig()
+	cfg.FieldMode = FieldModeFlat
+	m = decodeLine(t, encodeLine(t, cfg, entry(zapcore.InfoLevel, "m"), nil, []zapcore.Field{zap.String("caller", "hijack")}))
+	if _, ok := m["caller"]; ok || m["message"] != "m caller=hijack" {
+		t.Fatalf("caller present = %v, message = %q", ok, m["message"])
+	}
+}
+
 func TestMarshalerFailureIsNotSilent(t *testing.T) {
 	boom := errors.New("boom")
 	fail := zapcore.ObjectMarshalerFunc(func(zapcore.ObjectEncoder) error { return boom })

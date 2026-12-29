@@ -113,6 +113,8 @@ func TestConfigValidation(t *testing.T) {
 			c.PromoteFields = []string{"caller"}
 			c.EncoderConfig = &zapcore.EncoderConfig{CallerKey: "caller"}
 		}, "Config.PromoteFields"},
+		{"promote default encoder key", func(c *Config) { c.PromoteFields = []string{"caller"} }, "Config.PromoteFields"},
+		{"static default encoder key", func(c *Config) { c.StaticFields = map[string]any{"logger": "x"} }, "Config.StaticFields"},
 		{"static empty key", func(c *Config) { c.StaticFields = map[string]any{"": 1} }, "Config.StaticFields"},
 		{"static fixed key", func(c *Config) { c.StaticFields = map[string]any{"appname": "x"} }, "Config.StaticFields"},
 		{"static key also promoted", func(c *Config) {

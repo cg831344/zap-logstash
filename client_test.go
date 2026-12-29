@@ -377,9 +377,9 @@ func TestCoreCanBeTeedWithAnotherCore(t *testing.T) {
 }
 
 func TestNewLoggerWithCaller(t *testing.T) {
-	enc := DefaultEncoderConfig()
-	enc.CallerKey = "caller"
-	c, srv := newTestClient(t, func(cfg *Config) { cfg.EncoderConfig = &enc })
+	// The default encoder config names the caller field, so zap.AddCaller
+	// alone gets the call site into the record.
+	c, srv := newTestClient(t, nil)
 	logger := c.NewLogger(zapcore.InfoLevel, zap.AddCaller())
 
 	_, _, logLine, _ := runtime.Caller(0)

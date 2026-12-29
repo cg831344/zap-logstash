@@ -14,7 +14,10 @@
         "appname":    { "type": "keyword" },
         "hostip":     { "type": "ip" },
         "trace_id":   { "type": "keyword" },
-        "message":    { "type": "text" }
+        "message":    { "type": "text" },
+        "caller":     { "type": "keyword" },
+        "logger":     { "type": "keyword" },
+        "stacktrace": { "type": "text" }
       }
     }
   }
